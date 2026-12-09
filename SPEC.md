@@ -171,6 +171,9 @@ happens first:
   a tally is done first to make sure the proposal passes.
 * or on `EndBlock` when the proposal's voting period end just passed.
 
+`EndBlock` goes through the proposals in `voting_period_end` order, at most
+`MaxProposalsPerBlock` per block; the rest wait for the next blocks.
+
 If the tally result passes the decision policy's rules, then the proposal is
 marked as `PROPOSAL_STATUS_ACCEPTED`, or else it is marked as
 `PROPOSAL_STATUS_REJECTED`. In any case, no more voting is allowed anymore, and the tally
@@ -225,6 +228,9 @@ Proposals are pruned:
 
 whichever happens first.
 
+`EndBlock` prunes at most `MaxProposalsPerBlock` expired proposals per block,
+and only proposals it has already tallied; the rest wait for the next blocks.
+
 ## State
 
 The `group` module uses the `orm` package which provides table storage with support for
@@ -278,6 +284,12 @@ The value of `groupPolicySeq` is incremented when creating a new group policy an
 
 The second `0x1` corresponds to the ORM `sequenceStorageKey`.
 
+If an account already exists at the derived address, it becomes the group
+policy account, keeping its balance, when it is a base or vesting account with
+no public key and sequence 0 (nobody holds a key for the address, so it can
+only have received funds). Any other account makes the sequence move on to the
+next value.
+
 #### groupPolicyByGroupIndex
 
 `groupPolicyByGroupIndex` allows to retrieve group policies by group id:
@@ -309,6 +321,20 @@ The second `0x1` corresponds to the ORM `sequenceStorageKey`.
 `0x33 | sdk.FormatTimeBytes(proposal.VotingPeriodEnd) | BigEndian(ProposalId) -> []byte()`.
 
 This index is used when tallying the proposal votes at the end of the voting period, and for pruning proposals at `VotingPeriodEnd + MaxExecutionPeriod`.
+
+#### tallyCursor
+
+`0x34 -> []byte(key)`: the last `proposalsByVotingPeriodEndIndex` key (without
+the `0x33` prefix) that `EndBlock` went through; the next block resumes after
+it. Before the first `EndBlock`, or after a genesis import, it is absent and
+the index is gone through once from the start.
+
+#### lateTallyQueue
+
+`0x35 | proposalsByVotingPeriodEndIndex key -> []byte()`: proposals submitted
+with a `voting_period_end` already past (a negative voting period), so behind
+the `tallyCursor`. `EndBlock` handles them with the index entries, in key
+order, and removes them.
 
 ### Vote Table
 

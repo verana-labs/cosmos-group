@@ -1,17 +1,20 @@
 package keeper
 
 import (
+	"bytes"
 	"fmt"
 	"time"
 
 	"cosmossdk.io/core/address"
 	errorsmod "cosmossdk.io/errors"
 	"cosmossdk.io/log/v2"
+	"github.com/cosmos/cosmos-sdk/store/v2/prefix"
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/codec"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	"github.com/verana-labs/cosmos-group"
 	"github.com/verana-labs/cosmos-group/errors"
 	"github.com/verana-labs/cosmos-group/internal/orm"
@@ -39,12 +42,24 @@ const (
 	ProposalTableSeqPrefix           byte = 0x31
 	ProposalByGroupPolicyIndexPrefix byte = 0x32
 	ProposalsByVotingPeriodEndPrefix byte = 0x33
+	// TallyCursorKey holds the last ProposalsByVotingPeriodEnd key the EndBlocker tallied.
+	TallyCursorKey byte = 0x34
+	// LateTallyPrefix holds, under their ProposalsByVotingPeriodEnd keys, the
+	// proposals submitted with a voting period end already past.
+	LateTallyPrefix byte = 0x35
 
 	// Vote Table
 	VoteTablePrefix           byte = 0x40
 	VoteByProposalIndexPrefix byte = 0x41
 	VoteByVoterIndexPrefix    byte = 0x42
 )
+
+// MaxProposalsPerBlock bounds the proposals the EndBlocker tallies, and
+// separately prunes, in one block; the rest wait for the next blocks.
+const MaxProposalsPerBlock = 1000
+
+// noTallyCursor sorts before every ProposalsByVotingPeriodEnd key.
+var noTallyCursor = []byte{0}
 
 type Keeper struct {
 	key storetypes.StoreKey
@@ -236,37 +251,35 @@ func (k Keeper) GetGroupPolicySeq(ctx sdk.Context) uint64 {
 	return k.groupPolicySeq.CurVal(ctx.KVStore(k.key))
 }
 
-// proposalsByVPEnd returns all proposals whose voting_period_end is after the `endTime` time argument.
-func (k Keeper) proposalsByVPEnd(ctx sdk.Context, endTime time.Time) (proposals []group.Proposal, err error) {
-	timeBytes := sdk.FormatTimeBytes(endTime)
-	it, err := k.proposalsByVotingPeriodEnd.PrefixScan(ctx.KVStore(k.key), nil, timeBytes)
-	if err != nil {
-		return proposals, err
+// vpEndKey returns the ProposalsByVotingPeriodEnd key prefix of the voting period end t.
+func vpEndKey(t time.Time) []byte {
+	return orm.AddLengthPrefix(sdk.FormatTimeBytes(t))
+}
+
+// proposalIDOfVPEndKey returns the proposal id of a ProposalsByVotingPeriodEnd key.
+func proposalIDOfVPEndKey(key []byte) uint64 {
+	return orm.DecodeSequence(key[len(key)-orm.EncodedSeqLength:])
+}
+
+// firstKeys returns, in order, at most limit keys of store in [start, end).
+func firstKeys(store storetypes.KVStore, start, end []byte, limit int) [][]byte {
+	if start != nil && bytes.Compare(start, end) >= 0 {
+		return nil
 	}
+	it := store.Iterator(start, end)
 	defer it.Close()
-
-	for {
-		// Important: this following line cannot be outside of the for loop.
-		// It seems that when one unmarshals into the same `group.Proposal`
-		// reference, then gogoproto somehow "adds" the new bytes to the old
-		// object for some fields. When running simulations, for proposals with
-		// each 1-2 proposers, after a couple of loop iterations we got to a
-		// proposal with 60k+ proposers.
-		// So we're declaring a local variable that gets GCed.
-		//
-		// Also see `x/group/types/proposal_test.go`, TestGogoUnmarshalProposal().
-		var proposal group.Proposal
-		_, err := it.LoadNext(&proposal)
-		if errors.ErrORMIteratorDone.Is(err) {
-			break
-		}
-		if err != nil {
-			return proposals, err
-		}
-		proposals = append(proposals, proposal)
+	var keys [][]byte
+	for ; it.Valid() && len(keys) < limit; it.Next() {
+		keys = append(keys, bytes.Clone(it.Key()))
 	}
+	return keys
+}
 
-	return proposals, nil
+// markLateTally queues for the EndBlocker a proposal whose voting period end
+// is already past, so behind the tally cursor.
+func (k Keeper) markLateTally(ctx sdk.Context, proposal *group.Proposal) {
+	key := append(vpEndKey(proposal.VotingPeriodEnd), orm.EncodeSequence(proposal.Id)...)
+	prefix.NewStore(ctx.KVStore(k.key), []byte{LateTallyPrefix}).Set(key, []byte{})
 }
 
 // pruneProposal deletes a proposal from state.
@@ -367,17 +380,28 @@ func (k Keeper) votesByProposal(ctx sdk.Context, proposalID uint64) ([]group.Vot
 	return votes, nil
 }
 
-// PruneProposals prunes all proposals that are expired, i.e. whose
-// `voting_period + max_execution_period` is greater than the current block
-// time.
+// PruneProposals prunes, at most MaxProposalsPerBlock per call and in voting
+// period end order, the proposals whose `voting_period_end +
+// max_execution_period` is before the current block time and that
+// TallyProposalsAtVPEnd has passed. The rest wait for the next calls.
 func (k Keeper) PruneProposals(ctx sdk.Context) error {
-	proposals, err := k.proposalsByVPEnd(ctx, ctx.BlockTime().Add(-k.config.MaxExecutionPeriod))
-	if err != nil {
-		return nil
+	store := ctx.KVStore(k.key)
+	end := vpEndKey(ctx.BlockTime().Add(-k.config.MaxExecutionPeriod))
+	if cursor := store.Get([]byte{TallyCursorKey}); cursor != nil {
+		if next := append(bytes.Clone(cursor), 0); bytes.Compare(next, end) < 0 {
+			end = next
+		}
 	}
-	for _, proposal := range proposals {
-		err := k.pruneProposal(ctx, proposal.Id)
-		if err != nil {
+	if late := firstKeys(prefix.NewStore(store, []byte{LateTallyPrefix}), nil, end, 1); len(late) > 0 {
+		end = late[0]
+	}
+
+	for _, key := range firstKeys(prefix.NewStore(store, []byte{ProposalsByVotingPeriodEndPrefix}), nil, end, MaxProposalsPerBlock) {
+		var proposal group.Proposal
+		if _, err := k.proposalTable.GetOne(store, proposalIDOfVPEndKey(key), &proposal); err != nil {
+			return nil
+		}
+		if err := k.pruneProposal(ctx, proposal.Id); err != nil {
 			return err
 		}
 		// Emit event for proposal finalized with its result
@@ -394,15 +418,79 @@ func (k Keeper) PruneProposals(ctx sdk.Context) error {
 	return nil
 }
 
-// TallyProposalsAtVPEnd iterates over all proposals whose voting period
-// has ended, tallies their votes, prunes them, and updates the proposal's
-// `FinalTallyResult` field.
+// TallyProposalsAtVPEnd goes, in voting period end order and at most
+// MaxProposalsPerBlock per call, through the proposals whose voting period has
+// ended since the previous call: it tallies the submitted ones and prunes the
+// withdrawn and aborted ones. The rest wait for the next calls.
 func (k Keeper) TallyProposalsAtVPEnd(ctx sdk.Context) error {
-	proposals, err := k.proposalsByVPEnd(ctx, ctx.BlockTime())
-	if err != nil {
-		return nil
+	store := ctx.KVStore(k.key)
+	late := prefix.NewStore(store, []byte{LateTallyPrefix})
+	end := vpEndKey(ctx.BlockTime())
+
+	cursor := store.Get([]byte{TallyCursorKey})
+	passed := cursor
+	if passed == nil {
+		passed = noTallyCursor
 	}
-	for _, proposal := range proposals {
+	due := firstKeys(prefix.NewStore(store, []byte{ProposalsByVotingPeriodEndPrefix}), append(bytes.Clone(passed), 0), end, MaxProposalsPerBlock)
+	lateDue := firstKeys(late, nil, end, MaxProposalsPerBlock)
+
+	for range MaxProposalsPerBlock {
+		var key []byte
+		isLate, isDue := false, false
+		switch {
+		case len(lateDue) > 0 && (len(due) == 0 || bytes.Compare(lateDue[0], due[0]) <= 0):
+			key, lateDue, isLate = lateDue[0], lateDue[1:], true
+			if len(due) > 0 && bytes.Equal(due[0], key) {
+				due, isDue = due[1:], true
+			}
+		case len(due) > 0:
+			key, due, isDue = due[0], due[1:], true
+		}
+		if key == nil {
+			break
+		}
+
+		var proposal group.Proposal
+		if _, err := k.proposalTable.GetOne(store, proposalIDOfVPEndKey(key), &proposal); err == nil {
+			if err := k.tallyAtVPEnd(ctx, proposal); err != nil {
+				return err
+			}
+		} else if !sdkerrors.ErrNotFound.Is(err) {
+			break
+		}
+		if isLate {
+			late.Delete(key)
+		}
+		if isDue {
+			passed = key
+		}
+	}
+
+	if !bytes.Equal(passed, cursor) {
+		store.Set([]byte{TallyCursorKey}, passed)
+	}
+	return nil
+}
+
+// tallyAtVPEnd prunes a withdrawn or aborted proposal whose voting period has
+// ended, and tallies a submitted one.
+func (k Keeper) tallyAtVPEnd(ctx sdk.Context, proposal group.Proposal) error {
+	switch proposal.Status {
+	case group.PROPOSAL_STATUS_ABORTED, group.PROPOSAL_STATUS_WITHDRAWN:
+		if err := k.pruneProposal(ctx, proposal.Id); err != nil {
+			return err
+		}
+		if err := k.pruneVotes(ctx, proposal.Id); err != nil {
+			return err
+		}
+		// Emit event for proposal finalized with its result
+		return ctx.EventManager().EmitTypedEvent(
+			&group.EventProposalPruned{
+				ProposalId: proposal.Id,
+				Status:     proposal.Status,
+			})
+	case group.PROPOSAL_STATUS_SUBMITTED:
 		policyInfo, err := k.getGroupPolicyInfo(ctx, proposal.GroupPolicyAddress)
 		if err != nil {
 			return errorsmod.Wrap(err, "group policy")
@@ -413,34 +501,15 @@ func (k Keeper) TallyProposalsAtVPEnd(ctx sdk.Context) error {
 			return errorsmod.Wrap(err, "group")
 		}
 
-		proposalID := proposal.Id
-		switch proposal.Status {
-		case group.PROPOSAL_STATUS_ABORTED, group.PROPOSAL_STATUS_WITHDRAWN:
-			if err := k.pruneProposal(ctx, proposalID); err != nil {
-				return err
-			}
-			if err := k.pruneVotes(ctx, proposalID); err != nil {
-				return err
-			}
-			// Emit event for proposal finalized with its result
-			if err := ctx.EventManager().EmitTypedEvent(
-				&group.EventProposalPruned{
-					ProposalId: proposal.Id,
-					Status:     proposal.Status,
-				}); err != nil {
-				return err
-			}
-		case group.PROPOSAL_STATUS_SUBMITTED:
-			if err := k.doTallyAndUpdate(ctx, &proposal, electorate, policyInfo); err != nil {
-				return errorsmod.Wrap(err, "doTallyAndUpdate")
-			}
-
-			if err := k.proposalTable.Update(ctx.KVStore(k.key), proposal.Id, &proposal); err != nil {
-				return errorsmod.Wrap(err, "proposal update")
-			}
+		if err := k.doTallyAndUpdate(ctx, &proposal, electorate, policyInfo); err != nil {
+			return errorsmod.Wrap(err, "doTallyAndUpdate")
 		}
-		// Note: We do nothing if the proposal has been marked as ACCEPTED or
-		// REJECTED.
+
+		if err := k.proposalTable.Update(ctx.KVStore(k.key), proposal.Id, &proposal); err != nil {
+			return errorsmod.Wrap(err, "proposal update")
+		}
 	}
+	// Note: We do nothing if the proposal has been marked as ACCEPTED or
+	// REJECTED.
 	return nil
 }
