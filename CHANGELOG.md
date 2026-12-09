@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.54.1
+
+- `EndBlock` work per block no longer grows with finished proposals: tallying
+  resumes from a cursor (`0x34`), proposals submitted with a past voting period
+  end are queued (`0x35`), the policy and group are read only for submitted
+  proposals, and tallying and pruning each handle at most
+  `keeper.MaxProposalsPerBlock` (1000) proposals per block, the rest waiting
+  for the next blocks. No migration: without a cursor the index is gone through
+  once from the start.
+- `CreateGroupPolicy` claims a base or vesting account with no public key and
+  sequence 0 at the derived policy address, keeping its balance (and vesting
+  schedule), instead of skipping to the next sequence value, so funding future
+  policy addresses no longer makes creation run out of gas.
+
 ## v0.54.0
 
 Imported `x/group` and `proto/cosmos/group` from cosmos-sdk v0.53.8 (Apache-2.0),

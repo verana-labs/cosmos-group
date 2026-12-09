@@ -14,6 +14,7 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
+	vestexported "github.com/cosmos/cosmos-sdk/x/auth/vesting/exported"
 	govtypes "github.com/cosmos/cosmos-sdk/x/gov/types"
 	"github.com/verana-labs/cosmos-group"
 	"github.com/verana-labs/cosmos-group/errors"
@@ -387,10 +388,18 @@ func (k Keeper) CreateGroupPolicy(goCtx context.Context, msg *group.MsgCreateGro
 			return nil, err
 		}
 		accountAddr = sdk.AccAddress(ac.Address())
-		if k.accKeeper.GetAccount(ctx, accountAddr) != nil {
-			// handle a rare collision, in which case we just go on to the
-			// next sequence value and derive a new address.
-			continue
+		if existing := k.accKeeper.GetAccount(ctx, accountAddr); existing != nil {
+			if !claimablePolicyAccount(existing) {
+				// handle a rare collision, in which case we just go on to the
+				// next sequence value and derive a new address.
+				continue
+			}
+			// Funds sent to the address before the policy existed; keep them.
+			if err := existing.SetPubKey(ac); err != nil {
+				return nil, errorsmod.Wrap(err, "could not claim group policy account")
+			}
+			k.accKeeper.SetAccount(ctx, existing)
+			break
 		}
 
 		// group policy accounts are unclaimable base accounts
@@ -427,6 +436,21 @@ func (k Keeper) CreateGroupPolicy(goCtx context.Context, msg *group.MsgCreateGro
 	}
 
 	return &group.MsgCreateGroupPolicyResponse{Address: accountAddr.String()}, nil
+}
+
+// claimablePolicyAccount reports whether an account at a derived policy
+// address can become the policy account: a base or vesting account that never
+// signed, as nobody holds a key for that address.
+func claimablePolicyAccount(acc sdk.AccountI) bool {
+	if acc.GetPubKey() != nil || acc.GetSequence() != 0 {
+		return false
+	}
+	switch acc.(type) {
+	case *authtypes.BaseAccount, vestexported.VestingAccount:
+		return true
+	default:
+		return false
+	}
 }
 
 func (k Keeper) UpdateGroupPolicyAdmin(goCtx context.Context, msg *group.MsgUpdateGroupPolicyAdmin) (*group.MsgUpdateGroupPolicyAdminResponse, error) {
@@ -620,6 +644,9 @@ func (k Keeper) SubmitProposal(goCtx context.Context, msg *group.MsgSubmitPropos
 	id, err := k.proposalTable.Create(ctx.KVStore(k.key), m)
 	if err != nil {
 		return nil, errorsmod.Wrap(err, "create proposal")
+	}
+	if m.VotingPeriodEnd.Before(ctx.BlockTime()) {
+		k.markLateTally(ctx, m)
 	}
 
 	if err := ctx.EventManager().EmitTypedEvent(&group.EventSubmitProposal{ProposalId: id}); err != nil {

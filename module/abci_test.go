@@ -18,6 +18,7 @@ import (
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	simtestutil "github.com/cosmos/cosmos-sdk/testutil/sims"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authkeeper "github.com/cosmos/cosmos-sdk/x/auth/keeper"
 	bankkeeper "github.com/cosmos/cosmos-sdk/x/bank/keeper"
 	"github.com/cosmos/cosmos-sdk/x/bank/testutil"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
@@ -34,6 +35,7 @@ type IntegrationTestSuite struct {
 	ctx               sdk.Context
 	addrs             []sdk.AccAddress
 	groupKeeper       keeper.Keeper
+	accountKeeper     authkeeper.AccountKeeper
 	bankKeeper        bankkeeper.Keeper
 	stakingKeeper     *stakingkeeper.Keeper
 	interfaceRegistry codectypes.InterfaceRegistry
@@ -52,6 +54,7 @@ func (s *IntegrationTestSuite) SetupTest() {
 			depinject.Supply(log.NewNopLogger()),
 		),
 		&s.interfaceRegistry,
+		&s.accountKeeper,
 		&s.bankKeeper,
 		&s.stakingKeeper,
 		&s.groupKeeper,
