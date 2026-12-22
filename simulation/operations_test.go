@@ -448,13 +448,13 @@ func (suite *SimTestSuite) TestSimulateExec() {
 		ProposalId: proposalRes.ProposalId,
 		Voter:      addr,
 		Option:     group.VOTE_OPTION_YES,
-		Exec:       1,
 	})
 	suite.Require().NoError(err)
 
 	_, err = suite.app.FinalizeBlock(&abci.RequestFinalizeBlock{
 		Height: suite.app.LastBlockHeight() + 1,
 		Hash:   suite.app.LastCommitID().Hash,
+		Time:   suite.ctx.BlockTime().Add(2 * time.Hour),
 	})
 	suite.Require().NoError(err)
 

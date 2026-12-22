@@ -1246,7 +1246,7 @@ func simulateMsgExec(
 		proposalID := -1
 
 		for _, proposal := range proposals {
-			if proposal.Status == group.PROPOSAL_STATUS_ACCEPTED {
+			if proposal.Status == group.PROPOSAL_STATUS_ACCEPTED && proposal.ExecutorResult != group.PROPOSAL_EXECUTOR_RESULT_FAILURE {
 				proposalID = int(proposal.Id)
 				break
 			}
@@ -1278,7 +1278,7 @@ func simulateMsgExec(
 
 		_, _, err = app.SimDeliver(txGen.TxEncoder(), tx)
 		if err != nil {
-			if strings.Contains(err.Error(), "group was modified") || strings.Contains(err.Error(), "group policy was modified") {
+			if strings.Contains(err.Error(), "group was modified") || strings.Contains(err.Error(), "group policy was modified") || strings.Contains(err.Error(), "execution refused") {
 				return simtypes.NoOpMsg(group.ModuleName, sdk.MsgTypeURL(msg), "no-op:group/group-policy was modified"), nil, nil
 			}
 			return simtypes.NoOpMsg(group.ModuleName, sdk.MsgTypeURL(msg), "unable to deliver tx"), nil, err

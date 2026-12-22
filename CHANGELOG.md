@@ -13,6 +13,13 @@
   sequence 0 at the derived policy address, keeping its balance (and vesting
   schedule), instead of skipping to the next sequence value, so funding future
   policy addresses no longer makes creation run out of gas.
+- A proposal is final once one of its messages has failed in an execution:
+  `MsgExec` refuses it, for any executor. An execution refused before any
+  message runs (before the minimum execution period, after the maximum one,
+  messages not authorized for the policy, no handler) returns `ErrExecRefused`
+  and leaves the proposal, its votes and the events as they were. With
+  `EXEC_TRY`, such a refusal skips the execution: the vote or the submission
+  is recorded and the transaction succeeds.
 
 ## v0.54.0
 

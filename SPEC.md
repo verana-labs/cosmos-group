@@ -202,9 +202,16 @@ could be tallied and executed later on.
 A successful proposal execution will have its `ExecutorResult` marked as
 `PROPOSAL_EXECUTOR_RESULT_SUCCESS`. The proposal will be automatically pruned
 after execution. On the other hand, a failed proposal execution will be marked
-as `PROPOSAL_EXECUTOR_RESULT_FAILURE`. Such a proposal can be re-executed
-multiple times, until it expires after `MaxExecutionPeriod` after voting period
-end.
+as `PROPOSAL_EXECUTOR_RESULT_FAILURE`. Such a proposal is final: it is never
+executed again, by any account.
+
+An execution refused before any message runs (before the decision policy's
+minimum execution period, after `MaxExecutionPeriod`, messages not authorized
+for the group policy, a message without a handler) is not a failed execution.
+`Msg/Exec` returns an error (`ErrExecRefused`) and leaves the proposal, its
+votes and the events as they were, so it can be executed later. With `Exec`
+set to try on `Msg/Vote` or `Msg/SubmitProposal`, the vote or the proposal is
+recorded and the execution is skipped.
 
 ### Pruning
 
@@ -522,6 +529,8 @@ The messages that are part of this proposal won't be executed if:
 
 * the proposal has not been accepted by the group policy.
 * the proposal has already been successfully executed.
+* the proposal failed in a previous execution.
+* the execution is refused before any message runs (see above); nothing is recorded.
 
 ### Msg/LeaveGroup
 
