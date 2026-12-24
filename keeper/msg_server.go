@@ -882,6 +882,8 @@ func (k Keeper) exec(ctx sdk.Context, msg *group.MsgExec) (*group.MsgExecRespons
 	if proposal.ExecutorResult == group.PROPOSAL_EXECUTOR_RESULT_FAILURE {
 		return nil, errorsmod.Wrapf(errors.ErrExecRefused, "proposal %d failed in a previous execution and is final", proposal.Id)
 	}
+	// as stored: the tally below may change the status
+	stored := proposal
 
 	policyInfo, err := k.getGroupPolicyInfo(ctx, proposal.GroupPolicyAddress)
 	if err != nil {
@@ -918,6 +920,11 @@ func (k Keeper) exec(ctx sdk.Context, msg *group.MsgExec) (*group.MsgExecRespons
 
 		// Caching context so that we don't update the store in case of failure.
 		cacheCtx, flush := ctx.CacheContext()
+		// A message that executes this proposal again finds it final.
+		stored.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_FAILURE
+		if err := k.proposalTable.Update(cacheCtx.KVStore(k.key), proposal.Id, &stored); err != nil {
+			return nil, err
+		}
 		if results, err := k.doExecuteMsgs(cacheCtx, msgs); err != nil {
 			proposal.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_FAILURE
 			logs = fmt.Sprintf("proposal execution failed on proposal %d, because of error %s", proposal.Id, err.Error())

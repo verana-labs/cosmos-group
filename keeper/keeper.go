@@ -276,7 +276,7 @@ func firstKeys(store storetypes.KVStore, start, end []byte, limit int) [][]byte 
 }
 
 // markLateTally queues for the EndBlocker a proposal whose voting period end
-// is already past, so behind the tally cursor.
+// is already past, which the tally cursor may have passed.
 func (k Keeper) markLateTally(ctx sdk.Context, proposal *group.Proposal) {
 	key := append(vpEndKey(proposal.VotingPeriodEnd), orm.EncodeSequence(proposal.Id)...)
 	prefix.NewStore(ctx.KVStore(k.key), []byte{LateTallyPrefix}).Set(key, []byte{})
@@ -421,9 +421,12 @@ func (k Keeper) PruneProposals(ctx sdk.Context) error {
 // TallyProposalsAtVPEnd goes, in voting period end order and at most
 // MaxProposalsPerBlock per call, through the proposals whose voting period has
 // ended since the previous call: it tallies the submitted ones and prunes the
-// withdrawn and aborted ones. The rest wait for the next calls.
+// withdrawn and aborted ones. The queued proposals are left to their own pass,
+// at most MaxProposalsPerBlock per call too, so neither delays the other. The
+// rest wait for the next calls.
 func (k Keeper) TallyProposalsAtVPEnd(ctx sdk.Context) error {
 	store := ctx.KVStore(k.key)
+	index := prefix.NewStore(store, []byte{ProposalsByVotingPeriodEndPrefix})
 	late := prefix.NewStore(store, []byte{LateTallyPrefix})
 	end := vpEndKey(ctx.BlockTime())
 
@@ -432,45 +435,62 @@ func (k Keeper) TallyProposalsAtVPEnd(ctx sdk.Context) error {
 	if passed == nil {
 		passed = noTallyCursor
 	}
-	due := firstKeys(prefix.NewStore(store, []byte{ProposalsByVotingPeriodEndPrefix}), append(bytes.Clone(passed), 0), end, MaxProposalsPerBlock)
-	lateDue := firstKeys(late, nil, end, MaxProposalsPerBlock)
-
-	for range MaxProposalsPerBlock {
-		var key []byte
-		isLate, isDue := false, false
-		switch {
-		case len(lateDue) > 0 && (len(due) == 0 || bytes.Compare(lateDue[0], due[0]) <= 0):
-			key, lateDue, isLate = lateDue[0], lateDue[1:], true
-			if len(due) > 0 && bytes.Equal(due[0], key) {
-				due, isDue = due[1:], true
+	n := 0
+scan:
+	for {
+		keys := firstKeys(index, append(bytes.Clone(passed), 0), end, MaxProposalsPerBlock)
+		for _, key := range keys {
+			// a queued key is passed without counting: it is read here once
+			if !late.Has(key) {
+				if n == MaxProposalsPerBlock {
+					break scan
+				}
+				read, err := k.tallyVPEndKey(ctx, key)
+				if err != nil {
+					return err
+				}
+				if !read {
+					break scan
+				}
+				n++
 			}
-		case len(due) > 0:
-			key, due, isDue = due[0], due[1:], true
-		}
-		if key == nil {
-			break
-		}
-
-		var proposal group.Proposal
-		if _, err := k.proposalTable.GetOne(store, proposalIDOfVPEndKey(key), &proposal); err == nil {
-			if err := k.tallyAtVPEnd(ctx, proposal); err != nil {
-				return err
-			}
-		} else if !sdkerrors.ErrNotFound.Is(err) {
-			break
-		}
-		if isLate {
-			late.Delete(key)
-		}
-		if isDue {
 			passed = key
 		}
+		if len(keys) < MaxProposalsPerBlock {
+			break
+		}
 	}
-
 	if !bytes.Equal(passed, cursor) {
 		store.Set([]byte{TallyCursorKey}, passed)
 	}
+
+	// the queue, behind the cursor only
+	for _, key := range firstKeys(late, nil, append(bytes.Clone(passed), 0), MaxProposalsPerBlock) {
+		read, err := k.tallyVPEndKey(ctx, key)
+		if err != nil {
+			return err
+		}
+		if !read {
+			break
+		}
+		late.Delete(key)
+	}
 	return nil
+}
+
+// tallyVPEndKey runs tallyAtVPEnd on the proposal of a ProposalsByVotingPeriodEnd
+// key, if it still exists. It returns false when the proposal cannot be read.
+func (k Keeper) tallyVPEndKey(ctx sdk.Context, key []byte) (bool, error) {
+	var proposal group.Proposal
+	_, err := k.proposalTable.GetOne(ctx.KVStore(k.key), proposalIDOfVPEndKey(key), &proposal)
+	switch {
+	case err == nil:
+		return true, k.tallyAtVPEnd(ctx, proposal)
+	case sdkerrors.ErrNotFound.Is(err):
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 // tallyAtVPEnd prunes a withdrawn or aborted proposal whose voting period has

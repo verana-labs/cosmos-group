@@ -203,7 +203,9 @@ A successful proposal execution will have its `ExecutorResult` marked as
 `PROPOSAL_EXECUTOR_RESULT_SUCCESS`. The proposal will be automatically pruned
 after execution. On the other hand, a failed proposal execution will be marked
 as `PROPOSAL_EXECUTOR_RESULT_FAILURE`. Such a proposal is final: it is never
-executed again, by any account.
+executed again, by any account. A proposal is not executed again during its
+own execution either: a message that executes the proposal it belongs to is
+refused, so it fails like any other message.
 
 An execution refused before any message runs (before the decision policy's
 minimum execution period, after `MaxExecutionPeriod`, messages not authorized
@@ -339,9 +341,10 @@ the index is gone through once from the start.
 #### lateTallyQueue
 
 `0x35 | proposalsByVotingPeriodEndIndex key -> []byte()`: proposals submitted
-with a `voting_period_end` already past (a negative voting period), so behind
-the `tallyCursor`. `EndBlock` handles them with the index entries, in key
-order, and removes them.
+with a `voting_period_end` already past (a negative voting period), which the
+`tallyCursor` may have passed. `EndBlock` handles them in key order once the cursor has
+passed them, at most `MaxProposalsPerBlock` per block, and removes them. They
+do not count against the limit of the index entries.
 
 ### Vote Table
 
