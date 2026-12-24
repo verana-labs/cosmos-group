@@ -346,6 +346,13 @@ with a `voting_period_end` already past (a negative voting period), which the
 passed them, at most `MaxProposalsPerBlock` per block, and removes them. They
 do not count against the limit of the index entries.
 
+#### executingProposals
+
+`0x36 | BigEndian(ProposalId) -> []byte()`: the proposals whose messages are
+running. `Msg/Exec` refuses a proposal that has an entry. The entry is removed
+before a successful execution is written and dropped with a failed one, so it
+is never committed and is not part of the genesis state.
+
 ### Vote Table
 
 The `voteTable` stores `Vote`s: `0x40 | BigEndian(ProposalId) | []byte(voter.Address) -> ProtocolBuffer(Vote)`.

@@ -12,6 +12,7 @@ import (
 
 	errorsmod "cosmossdk.io/errors"
 
+	"github.com/cosmos/cosmos-sdk/store/v2/prefix"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
@@ -882,8 +883,10 @@ func (k Keeper) exec(ctx sdk.Context, msg *group.MsgExec) (*group.MsgExecRespons
 	if proposal.ExecutorResult == group.PROPOSAL_EXECUTOR_RESULT_FAILURE {
 		return nil, errorsmod.Wrapf(errors.ErrExecRefused, "proposal %d failed in a previous execution and is final", proposal.Id)
 	}
-	// as stored: the tally below may change the status
-	stored := proposal
+	executing := sdk.Uint64ToBigEndian(proposal.Id)
+	if prefix.NewStore(ctx.KVStore(k.key), []byte{ExecutingPrefix}).Has(executing) {
+		return nil, errorsmod.Wrapf(errors.ErrExecRefused, "proposal %d is being executed", proposal.Id)
+	}
 
 	policyInfo, err := k.getGroupPolicyInfo(ctx, proposal.GroupPolicyAddress)
 	if err != nil {
@@ -920,17 +923,16 @@ func (k Keeper) exec(ctx sdk.Context, msg *group.MsgExec) (*group.MsgExecRespons
 
 		// Caching context so that we don't update the store in case of failure.
 		cacheCtx, flush := ctx.CacheContext()
-		// A message that executes this proposal again finds it final.
-		stored.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_FAILURE
-		if err := k.proposalTable.Update(cacheCtx.KVStore(k.key), proposal.Id, &stored); err != nil {
-			return nil, err
-		}
+		// A message that executes this proposal again is refused.
+		marks := prefix.NewStore(cacheCtx.KVStore(k.key), []byte{ExecutingPrefix})
+		marks.Set(executing, []byte{})
 		if results, err := k.doExecuteMsgs(cacheCtx, msgs); err != nil {
 			proposal.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_FAILURE
 			logs = fmt.Sprintf("proposal execution failed on proposal %d, because of error %s", proposal.Id, err.Error())
 			k.Logger(ctx).Info("proposal execution failed", "cause", err, "proposalID", proposal.Id)
 		} else {
 			proposal.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_SUCCESS
+			marks.Delete(executing)
 			flush()
 
 			for _, res := range results {

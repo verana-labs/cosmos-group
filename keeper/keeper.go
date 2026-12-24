@@ -47,6 +47,9 @@ const (
 	// LateTallyPrefix holds, under their ProposalsByVotingPeriodEnd keys, the
 	// proposals submitted with a voting period end already past.
 	LateTallyPrefix byte = 0x35
+	// ExecutingPrefix holds the ids of the proposals being executed. An entry
+	// lives while the messages of its proposal run and is never committed.
+	ExecutingPrefix byte = 0x36
 
 	// Vote Table
 	VoteTablePrefix           byte = 0x40

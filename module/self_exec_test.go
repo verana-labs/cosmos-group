@@ -3,10 +3,12 @@ package module_test
 import (
 	"time"
 
+	"github.com/cosmos/cosmos-sdk/store/v2/prefix"
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/verana-labs/cosmos-group"
 	"github.com/verana-labs/cosmos-group/errors"
+	"github.com/verana-labs/cosmos-group/keeper"
 	"github.com/verana-labs/cosmos-group/module"
 )
 
@@ -42,6 +44,12 @@ func (s *IntegrationTestSuite) TestExecProposalExecutingItself() {
 		s.Require().Equal(group.PROPOSAL_STATUS_ACCEPTED, res.Proposal.Status)
 		return res.Proposal.ExecutorResult
 	}
+	// noMarks requires that no proposal is left marked as being executed.
+	noMarks := func(ctx sdk.Context) {
+		it := prefix.NewStore(ctx.KVStore(s.key), []byte{keeper.ExecutingPrefix}).Iterator(nil, nil)
+		defer it.Close()
+		s.Require().False(it.Valid())
+	}
 
 	for name, tallied := range map[string]bool{"accepted at voting period end": true, "still in voting": false} {
 		s.Run(name, func() {
@@ -58,6 +66,8 @@ func (s *IntegrationTestSuite) TestExecProposalExecutingItself() {
 			s.Require().NoError(err)
 			s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_FAILURE, res.Result)
 			s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_FAILURE, result(ctx, id))
+
+			noMarks(ctx)
 
 			_, err = exec(ctx, id)
 			s.Require().ErrorIs(err, errors.ErrExecRefused)
@@ -78,5 +88,6 @@ func (s *IntegrationTestSuite) TestExecProposalExecutingItself() {
 		s.Require().NoError(err)
 		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_SUCCESS, res.Result)
 		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_FAILURE, result(ctx, second))
+		noMarks(ctx)
 	})
 }

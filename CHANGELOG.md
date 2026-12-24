@@ -21,7 +21,9 @@
   `EXEC_TRY`, such a refusal skips the execution: the vote or the submission
   is recorded and the transaction succeeds.
 - A message that executes the proposal it belongs to is refused instead of
-  executing the proposal again, level after level, until the gas runs out.
+  executing the proposal again, level after level, until the gas runs out. A
+  proposal is marked (`0x36`) while its messages run; the mark is never
+  committed.
 
 ## v0.54.0
 
