@@ -610,65 +610,21 @@ func (s *TestSuite) TestTallyProposalsAtVPEnd_StateWithoutCursor() {
 	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(old[len(old)-1]))
 }
 
-func (s *TestSuite) TestTallyProposalsAtVPEnd_PastVotingPeriodEnd() {
-	now := s.blockTime
-	s.submitEmptyProposals(now, 1)
-	now = now.Add(2 * time.Second)
-	s.endBlock(now)
+func (s *TestSuite) TestDecisionPolicyNegativeVotingPeriod() {
+	for _, policy := range []group.DecisionPolicy{
+		group.NewThresholdDecisionPolicy("1", -1, 0),
+		group.NewPercentageDecisionPolicy("0.5", -time.Hour, 0),
+	} {
+		create := &group.MsgCreateGroupPolicy{Admin: s.addrs[0].String(), GroupId: s.groupID}
+		s.Require().NoError(create.SetDecisionPolicy(policy))
+		_, err := s.groupKeeper.CreateGroupPolicy(s.ctx, create)
+		s.Require().ErrorContains(err, "voting period cannot be negative")
 
-	policyReq := &group.MsgCreateGroupPolicy{Admin: s.addrs[0].String(), GroupId: s.groupID}
-	s.Require().NoError(policyReq.SetDecisionPolicy(group.NewThresholdDecisionPolicy("1", -time.Hour, 0)))
-	s.setNextAccount()
-	policyRes, err := s.groupKeeper.CreateGroupPolicy(s.ctx, policyReq)
-	s.Require().NoError(err)
-
-	now = now.Add(2 * time.Second)
-	ctx := s.sdkCtx.WithBlockTime(now)
-	var ids []uint64
-	for range 2 {
-		res, err := s.groupKeeper.SubmitProposal(ctx, &group.MsgSubmitProposal{
-			GroupPolicyAddress: policyRes.Address,
-			Proposers:          []string{s.addrs[1].String()},
-		})
-		s.Require().NoError(err)
-		ids = append(ids, res.ProposalId)
+		update := &group.MsgUpdateGroupPolicyDecisionPolicy{Admin: s.addrs[0].String(), GroupPolicyAddress: s.groupPolicyAddr.String()}
+		s.Require().NoError(update.SetDecisionPolicy(policy))
+		_, err = s.groupKeeper.UpdateGroupPolicyDecisionPolicy(s.ctx, update)
+		s.Require().ErrorContains(err, "voting period cannot be negative")
 	}
-	_, err = s.groupKeeper.WithdrawProposal(ctx, &group.MsgWithdrawProposal{ProposalId: ids[1], Address: s.addrs[1].String()})
-	s.Require().NoError(err)
-
-	s.endBlock(now)
-	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(ids[0]))
-	s.Require().Equal(group.PROPOSAL_STATUS_UNSPECIFIED, s.proposalStatus(ids[1]))
-}
-
-func (s *TestSuite) TestTallyProposalsAtVPEnd_QueueDoesNotDelayIndex() {
-	policyReq := &group.MsgCreateGroupPolicy{Admin: s.addrs[0].String(), GroupId: s.groupID}
-	s.Require().NoError(policyReq.SetDecisionPolicy(group.NewThresholdDecisionPolicy("1", -time.Hour, 0)))
-	s.setNextAccount()
-	policyRes, err := s.groupKeeper.CreateGroupPolicy(s.ctx, policyReq)
-	s.Require().NoError(err)
-
-	now := s.blockTime
-	indexed := s.submitEmptyProposals(now, 1)
-	now = now.Add(2 * time.Second)
-	ctx := s.sdkCtx.WithBlockTime(now)
-	queued := make([]uint64, keeper.MaxProposalsPerBlock+5)
-	for i := range queued {
-		res, err := s.groupKeeper.SubmitProposal(ctx, &group.MsgSubmitProposal{
-			GroupPolicyAddress: policyRes.Address,
-			Proposers:          []string{s.addrs[1].String()},
-		})
-		s.Require().NoError(err)
-		queued[i] = res.ProposalId
-	}
-
-	s.endBlock(now)
-	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(indexed[0]))
-	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(queued[keeper.MaxProposalsPerBlock-1]))
-	s.Require().Equal(group.PROPOSAL_STATUS_SUBMITTED, s.proposalStatus(queued[keeper.MaxProposalsPerBlock]))
-
-	s.endBlock(now.Add(time.Second))
-	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(queued[len(queued)-1]))
 }
 
 func (s *TestSuite) TestPruneProposals_PerBlockLimit() {

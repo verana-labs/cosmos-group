@@ -350,6 +350,9 @@ func (k Keeper) CreateGroupPolicy(goCtx context.Context, msg *group.MsgCreateGro
 	if err := policy.ValidateBasic(); err != nil {
 		return nil, errorsmod.Wrap(err, "decision policy")
 	}
+	if err := assertVotingPeriod(policy); err != nil {
+		return nil, err
+	}
 
 	reqGroupAdmin, err := k.accKeeper.AddressCodec().StringToBytes(msg.GetAdmin())
 	if err != nil {
@@ -487,6 +490,9 @@ func (k Keeper) UpdateGroupPolicyDecisionPolicy(goCtx context.Context, msg *grou
 	if err := policy.ValidateBasic(); err != nil {
 		return nil, errorsmod.Wrap(err, "decision policy")
 	}
+	if err := assertVotingPeriod(policy); err != nil {
+		return nil, err
+	}
 
 	ctx := sdk.UnwrapSDKContext(goCtx)
 	action := func(groupPolicy *group.GroupPolicyInfo) error {
@@ -623,6 +629,12 @@ func (k Keeper) SubmitProposal(goCtx context.Context, msg *group.MsgSubmitPropos
 		return nil, err
 	}
 
+	// A policy already in state can hold one: nobody could vote, and the
+	// EndBlocker may have passed the voting period end already.
+	if err := assertVotingPeriod(policy); err != nil {
+		return nil, err
+	}
+
 	m := &group.Proposal{
 		Id:                 k.proposalTable.Sequence().PeekNextVal(ctx.KVStore(k.key)),
 		GroupPolicyAddress: msg.GroupPolicyAddress,
@@ -646,9 +658,6 @@ func (k Keeper) SubmitProposal(goCtx context.Context, msg *group.MsgSubmitPropos
 	id, err := k.proposalTable.Create(ctx.KVStore(k.key), m)
 	if err != nil {
 		return nil, errorsmod.Wrap(err, "create proposal")
-	}
-	if m.VotingPeriodEnd.Before(ctx.BlockTime()) {
-		k.markLateTally(ctx, m)
 	}
 
 	if err := ctx.EventManager().EmitTypedEvent(&group.EventSubmitProposal{ProposalId: id}); err != nil {
@@ -1222,6 +1231,16 @@ func (k Keeper) validateMembers(members []group.MemberRequest) error {
 // isProposer checks that an address is a proposer of a given proposal.
 func isProposer(proposal group.Proposal, address string) bool {
 	return slices.Contains(proposal.Proposers, address)
+}
+
+// assertVotingPeriod refuses a negative voting period. It is not part of
+// ValidateBasic, which also runs on every write and genesis import of a policy
+// that an earlier version accepted.
+func assertVotingPeriod(policy group.DecisionPolicy) error {
+	if policy.GetVotingPeriod() < 0 {
+		return errorsmod.Wrap(errors.ErrInvalid, "voting period cannot be negative")
+	}
+	return nil
 }
 
 func validateMsgs(msgs []sdk.Msg) error {

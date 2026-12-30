@@ -89,7 +89,7 @@ All decision policies generally would have a mininum execution period and a
 maximum voting window. The minimum execution period is the minimum amount of time
 that must pass after submission in order for a proposal to potentially be executed, and it may
 be set to 0. The maximum voting window is the maximum time after submission that a proposal may
-be voted on before it is tallied.
+be voted on before it is tallied, and it must be positive.
 
 The chain developer also defines an app-wide maximum execution period, which is
 the maximum amount of time after a proposal's voting period end where users are
@@ -206,6 +206,13 @@ as `PROPOSAL_EXECUTOR_RESULT_FAILURE`. Such a proposal is final: it is never
 executed again, by any account. A proposal is not executed again during its
 own execution either: a message that executes the proposal it belongs to is
 refused, so it fails like any other message.
+
+This differs from `x/group` in the Cosmos SDK, where a failed proposal can be
+executed again. Since any user can execute an accepted proposal, a proposal
+whose messages cannot succeed yet, such as a payment before the funds have
+arrived, can be made to fail for good: the group then submits and votes it
+again. A group should accept a proposal only once its messages can succeed, or
+set a `min_execution_period` that leaves time for what they depend on.
 
 An execution refused before any message runs (before the decision policy's
 minimum execution period, after `MaxExecutionPeriod`, messages not authorized
@@ -337,14 +344,6 @@ This index is used when tallying the proposal votes at the end of the voting per
 the `0x33` prefix) that `EndBlock` went through; the next block resumes after
 it. Before the first `EndBlock`, or after a genesis import, it is absent and
 the index is gone through once from the start.
-
-#### lateTallyQueue
-
-`0x35 | proposalsByVotingPeriodEndIndex key -> []byte()`: proposals submitted
-with a `voting_period_end` already past (a negative voting period), which the
-`tallyCursor` may have passed. `EndBlock` handles them in key order once the cursor has
-passed them, at most `MaxProposalsPerBlock` per block, and removes them. They
-do not count against the limit of the index entries.
 
 #### executingProposals
 

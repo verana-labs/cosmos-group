@@ -44,9 +44,6 @@ const (
 	ProposalsByVotingPeriodEndPrefix byte = 0x33
 	// TallyCursorKey holds the last ProposalsByVotingPeriodEnd key the EndBlocker tallied.
 	TallyCursorKey byte = 0x34
-	// LateTallyPrefix holds, under their ProposalsByVotingPeriodEnd keys, the
-	// proposals submitted with a voting period end already past.
-	LateTallyPrefix byte = 0x35
 	// ExecutingPrefix holds the ids of the proposals being executed. An entry
 	// lives while the messages of its proposal run and is never committed.
 	ExecutingPrefix byte = 0x36
@@ -60,9 +57,6 @@ const (
 // MaxProposalsPerBlock bounds the proposals the EndBlocker tallies, and
 // separately prunes, in one block; the rest wait for the next blocks.
 const MaxProposalsPerBlock = 1000
-
-// noTallyCursor sorts before every ProposalsByVotingPeriodEnd key.
-var noTallyCursor = []byte{0}
 
 type Keeper struct {
 	key storetypes.StoreKey
@@ -278,13 +272,6 @@ func firstKeys(store storetypes.KVStore, start, end []byte, limit int) [][]byte 
 	return keys
 }
 
-// markLateTally queues for the EndBlocker a proposal whose voting period end
-// is already past, which the tally cursor may have passed.
-func (k Keeper) markLateTally(ctx sdk.Context, proposal *group.Proposal) {
-	key := append(vpEndKey(proposal.VotingPeriodEnd), orm.EncodeSequence(proposal.Id)...)
-	prefix.NewStore(ctx.KVStore(k.key), []byte{LateTallyPrefix}).Set(key, []byte{})
-}
-
 // pruneProposal deletes a proposal from state.
 func (k Keeper) pruneProposal(ctx sdk.Context, proposalID uint64) error {
 	store := ctx.KVStore(k.key)
@@ -395,9 +382,6 @@ func (k Keeper) PruneProposals(ctx sdk.Context) error {
 			end = next
 		}
 	}
-	if late := firstKeys(prefix.NewStore(store, []byte{LateTallyPrefix}), nil, end, 1); len(late) > 0 {
-		end = late[0]
-	}
 
 	for _, key := range firstKeys(prefix.NewStore(store, []byte{ProposalsByVotingPeriodEndPrefix}), nil, end, MaxProposalsPerBlock) {
 		var proposal group.Proposal
@@ -424,51 +408,16 @@ func (k Keeper) PruneProposals(ctx sdk.Context) error {
 // TallyProposalsAtVPEnd goes, in voting period end order and at most
 // MaxProposalsPerBlock per call, through the proposals whose voting period has
 // ended since the previous call: it tallies the submitted ones and prunes the
-// withdrawn and aborted ones. The queued proposals are left to their own pass,
-// at most MaxProposalsPerBlock per call too, so neither delays the other. The
-// rest wait for the next calls.
+// withdrawn and aborted ones. The rest wait for the next calls.
 func (k Keeper) TallyProposalsAtVPEnd(ctx sdk.Context) error {
 	store := ctx.KVStore(k.key)
+	var start, passed []byte
+	if cursor := store.Get([]byte{TallyCursorKey}); cursor != nil {
+		start = append(bytes.Clone(cursor), 0)
+	}
+
 	index := prefix.NewStore(store, []byte{ProposalsByVotingPeriodEndPrefix})
-	late := prefix.NewStore(store, []byte{LateTallyPrefix})
-	end := vpEndKey(ctx.BlockTime())
-
-	cursor := store.Get([]byte{TallyCursorKey})
-	passed := cursor
-	if passed == nil {
-		passed = noTallyCursor
-	}
-	n := 0
-scan:
-	for {
-		keys := firstKeys(index, append(bytes.Clone(passed), 0), end, MaxProposalsPerBlock)
-		for _, key := range keys {
-			// a queued key is passed without counting: it is read here once
-			if !late.Has(key) {
-				if n == MaxProposalsPerBlock {
-					break scan
-				}
-				read, err := k.tallyVPEndKey(ctx, key)
-				if err != nil {
-					return err
-				}
-				if !read {
-					break scan
-				}
-				n++
-			}
-			passed = key
-		}
-		if len(keys) < MaxProposalsPerBlock {
-			break
-		}
-	}
-	if !bytes.Equal(passed, cursor) {
-		store.Set([]byte{TallyCursorKey}, passed)
-	}
-
-	// the queue, behind the cursor only
-	for _, key := range firstKeys(late, nil, append(bytes.Clone(passed), 0), MaxProposalsPerBlock) {
+	for _, key := range firstKeys(index, start, vpEndKey(ctx.BlockTime()), MaxProposalsPerBlock) {
 		read, err := k.tallyVPEndKey(ctx, key)
 		if err != nil {
 			return err
@@ -476,7 +425,10 @@ scan:
 		if !read {
 			break
 		}
-		late.Delete(key)
+		passed = key
+	}
+	if passed != nil {
+		store.Set([]byte{TallyCursorKey}, passed)
 	}
 	return nil
 }
