@@ -89,7 +89,7 @@ All decision policies generally would have a mininum execution period and a
 maximum voting window. The minimum execution period is the minimum amount of time
 that must pass after submission in order for a proposal to potentially be executed, and it may
 be set to 0. The maximum voting window is the maximum time after submission that a proposal may
-be voted on before it is tallied.
+be voted on before it is tallied, and it must be positive.
 
 The chain developer also defines an app-wide maximum execution period, which is
 the maximum amount of time after a proposal's voting period end where users are
@@ -171,6 +171,9 @@ happens first:
   a tally is done first to make sure the proposal passes.
 * or on `EndBlock` when the proposal's voting period end just passed.
 
+`EndBlock` goes through the proposals in `voting_period_end` order, at most
+`MaxProposalsPerBlock` per block; the rest wait for the next blocks.
+
 If the tally result passes the decision policy's rules, then the proposal is
 marked as `PROPOSAL_STATUS_ACCEPTED`, or else it is marked as
 `PROPOSAL_STATUS_REJECTED`. In any case, no more voting is allowed anymore, and the tally
@@ -199,9 +202,25 @@ could be tallied and executed later on.
 A successful proposal execution will have its `ExecutorResult` marked as
 `PROPOSAL_EXECUTOR_RESULT_SUCCESS`. The proposal will be automatically pruned
 after execution. On the other hand, a failed proposal execution will be marked
-as `PROPOSAL_EXECUTOR_RESULT_FAILURE`. Such a proposal can be re-executed
-multiple times, until it expires after `MaxExecutionPeriod` after voting period
-end.
+as `PROPOSAL_EXECUTOR_RESULT_FAILURE`. Such a proposal is final: it is never
+executed again, by any account. A proposal is not executed again during its
+own execution either: a message that executes the proposal it belongs to is
+refused, so it fails like any other message.
+
+This differs from `x/group` in the Cosmos SDK, where a failed proposal can be
+executed again. Since any user can execute an accepted proposal, a proposal
+whose messages cannot succeed yet, such as a payment before the funds have
+arrived, can be made to fail for good: the group then submits and votes it
+again. A group should accept a proposal only once its messages can succeed, or
+set a `min_execution_period` that leaves time for what they depend on.
+
+An execution refused before any message runs (before the decision policy's
+minimum execution period, after `MaxExecutionPeriod`, messages not authorized
+for the group policy, a message without a handler) is not a failed execution.
+`Msg/Exec` returns an error (`ErrExecRefused`) and leaves the proposal, its
+votes and the events as they were, so it can be executed later. With `Exec`
+set to try on `Msg/Vote` or `Msg/SubmitProposal`, the vote or the proposal is
+recorded and the execution is skipped.
 
 ### Pruning
 
@@ -224,6 +243,9 @@ Proposals are pruned:
   `max_execution_period` (defined as an app-wide configuration) is passed,
 
 whichever happens first.
+
+`EndBlock` prunes at most `MaxProposalsPerBlock` expired proposals per block,
+and only proposals it has already tallied; the rest wait for the next blocks.
 
 ## State
 
@@ -278,6 +300,12 @@ The value of `groupPolicySeq` is incremented when creating a new group policy an
 
 The second `0x1` corresponds to the ORM `sequenceStorageKey`.
 
+If an account already exists at the derived address, it becomes the group
+policy account, keeping its balance, when it is a base or vesting account with
+no public key and sequence 0 (nobody holds a key for the address, so it can
+only have received funds). Any other account makes the sequence move on to the
+next value.
+
 #### groupPolicyByGroupIndex
 
 `groupPolicyByGroupIndex` allows to retrieve group policies by group id:
@@ -309,6 +337,20 @@ The second `0x1` corresponds to the ORM `sequenceStorageKey`.
 `0x33 | sdk.FormatTimeBytes(proposal.VotingPeriodEnd) | BigEndian(ProposalId) -> []byte()`.
 
 This index is used when tallying the proposal votes at the end of the voting period, and for pruning proposals at `VotingPeriodEnd + MaxExecutionPeriod`.
+
+#### tallyCursor
+
+`0x34 -> []byte(key)`: the last `proposalsByVotingPeriodEndIndex` key (without
+the `0x33` prefix) that `EndBlock` went through; the next block resumes after
+it. Before the first `EndBlock`, or after a genesis import, it is absent and
+the index is gone through once from the start.
+
+#### executingProposals
+
+`0x36 | BigEndian(ProposalId) -> []byte()`: the proposals whose messages are
+running. `Msg/Exec` refuses a proposal that has an entry. The entry is removed
+before a successful execution is written and dropped with a failed one, so it
+is never committed and is not part of the genesis state.
 
 ### Vote Table
 
@@ -496,6 +538,8 @@ The messages that are part of this proposal won't be executed if:
 
 * the proposal has not been accepted by the group policy.
 * the proposal has already been successfully executed.
+* the proposal failed in a previous execution.
+* the execution is refused before any message runs (see above); nothing is recorded.
 
 ### Msg/LeaveGroup
 

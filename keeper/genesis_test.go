@@ -212,6 +212,36 @@ func (s *GenesisTestSuite) TestInitExportGenesis() {
 	s.Require().Equal(genesisState.ProposalSeq, exportedGenesisState.ProposalSeq)
 }
 
+// An earlier version accepted a negative voting period: such a policy stays
+// importable and can be corrected, but takes no proposal.
+func (s *GenesisTestSuite) TestInitGenesisNegativeVotingPeriod() {
+	policy := &group.GroupPolicyInfo{Address: accAddr.String(), GroupId: 1, Admin: accAddr.String(), Version: 1}
+	s.Require().NoError(policy.SetDecisionPolicy(group.NewThresholdDecisionPolicy("1", -1, 0)))
+	state := &group.GenesisState{
+		GroupSeq:       1,
+		Groups:         []*group.GroupInfo{{Id: 1, Admin: accAddr.String(), Version: 1, TotalWeight: "1"}},
+		GroupMembers:   []*group.GroupMember{{GroupId: 1, Member: &group.Member{Address: memberAddr.String(), Weight: "1"}}},
+		GroupPolicySeq: 1,
+		GroupPolicies:  []*group.GroupPolicyInfo{policy},
+	}
+	s.Require().NoError(state.Validate())
+	s.keeper.InitGenesis(s.sdkCtx, s.cdc, s.cdc.MustMarshalJSON(state))
+
+	submit := &group.MsgSubmitProposal{GroupPolicyAddress: accAddr.String(), Proposers: []string{memberAddr.String()}}
+	_, err := s.keeper.SubmitProposal(s.ctx, submit)
+	s.Require().ErrorContains(err, "voting period cannot be negative")
+
+	_, err = s.keeper.UpdateGroupPolicyMetadata(s.ctx, &group.MsgUpdateGroupPolicyMetadata{Admin: accAddr.String(), GroupPolicyAddress: accAddr.String(), Metadata: "m"})
+	s.Require().NoError(err)
+
+	update := &group.MsgUpdateGroupPolicyDecisionPolicy{Admin: accAddr.String(), GroupPolicyAddress: accAddr.String()}
+	s.Require().NoError(update.SetDecisionPolicy(group.NewThresholdDecisionPolicy("1", time.Second, 0)))
+	_, err = s.keeper.UpdateGroupPolicyDecisionPolicy(s.ctx, update)
+	s.Require().NoError(err)
+	_, err = s.keeper.SubmitProposal(s.ctx, submit)
+	s.Require().NoError(err)
+}
+
 func (s *GenesisTestSuite) assertGroupPoliciesEqual(g, other *group.GroupPolicyInfo) {
 	require := s.Require()
 	require.Equal(g.Address, other.Address)

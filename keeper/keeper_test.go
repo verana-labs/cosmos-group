@@ -525,3 +525,120 @@ func (s *TestSuite) TestTallyProposalsAtVPEnd_GroupMemberLeaving() {
 	s.Require().NoError(s.groupKeeper.TallyProposalsAtVPEnd(ctx))
 	s.NotPanics(func() { _ = module.EndBlocker(ctx, s.groupKeeper) })
 }
+
+// submitEmptyProposals submits n proposals without messages to the suite's
+// policy at blockTime.
+func (s *TestSuite) submitEmptyProposals(blockTime time.Time, n int) []uint64 {
+	ctx := s.sdkCtx.WithBlockTime(blockTime)
+	ids := make([]uint64, n)
+	for i := range ids {
+		res, err := s.groupKeeper.SubmitProposal(ctx, &group.MsgSubmitProposal{
+			GroupPolicyAddress: s.groupPolicyAddr.String(),
+			Proposers:          []string{s.addrs[1].String()},
+		})
+		s.Require().NoError(err)
+		ids[i] = res.ProposalId
+	}
+	return ids
+}
+
+// endBlock runs the EndBlocker at blockTime and returns the gas of its store accesses.
+func (s *TestSuite) endBlock(blockTime time.Time) storetypes.Gas {
+	ctx := s.sdkCtx.WithBlockTime(blockTime).WithGasMeter(storetypes.NewInfiniteGasMeter())
+	s.Require().NoError(module.EndBlocker(ctx, s.groupKeeper))
+	return ctx.GasMeter().GasConsumed()
+}
+
+// proposalStatus returns PROPOSAL_STATUS_UNSPECIFIED once the proposal is pruned.
+func (s *TestSuite) proposalStatus(id uint64) group.ProposalStatus {
+	res, err := s.groupKeeper.Proposal(s.ctx, &group.QueryProposalRequest{ProposalId: id})
+	if err != nil {
+		s.Require().ErrorContains(err, "not found")
+		return group.PROPOSAL_STATUS_UNSPECIFIED
+	}
+	return res.Proposal.Status
+}
+
+func (s *TestSuite) TestTallyProposalsAtVPEnd_FinishedProposals() {
+	now := s.blockTime
+	first := s.submitEmptyProposals(now, 10)
+	now = now.Add(2 * time.Second)
+	s.endBlock(now)
+	now = now.Add(time.Second)
+	idle := s.endBlock(now)
+
+	s.submitEmptyProposals(now, 3*keeper.MaxProposalsPerBlock)
+	for range 4 {
+		now = now.Add(2 * time.Second)
+		s.endBlock(now)
+	}
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(first[0]))
+
+	now = now.Add(time.Second)
+	s.Require().Equal(idle, s.endBlock(now))
+}
+
+func (s *TestSuite) TestTallyProposalsAtVPEnd_PerBlockLimit() {
+	ids := s.submitEmptyProposals(s.blockTime, keeper.MaxProposalsPerBlock+5)
+	now := s.blockTime.Add(2 * time.Second)
+
+	s.Require().NoError(s.groupKeeper.TallyProposalsAtVPEnd(s.sdkCtx.WithBlockTime(now)))
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(ids[keeper.MaxProposalsPerBlock-1]))
+	s.Require().Equal(group.PROPOSAL_STATUS_SUBMITTED, s.proposalStatus(ids[keeper.MaxProposalsPerBlock]))
+
+	s.Require().NoError(s.groupKeeper.TallyProposalsAtVPEnd(s.sdkCtx.WithBlockTime(now.Add(time.Second))))
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(ids[len(ids)-1]))
+}
+
+func (s *TestSuite) TestTallyProposalsAtVPEnd_StateWithoutCursor() {
+	// finished without the EndBlocker, as before the tally cursor existed
+	old := s.submitEmptyProposals(s.blockTime, keeper.MaxProposalsPerBlock+5)
+	now := s.blockTime.Add(2 * time.Second)
+	for _, id := range old {
+		_, err := s.groupKeeper.Exec(s.sdkCtx.WithBlockTime(now), &group.MsgExec{ProposalId: id, Executor: s.addrs[1].String()})
+		s.Require().NoError(err)
+	}
+	fresh := s.submitEmptyProposals(now, 1)
+
+	now = now.Add(2 * time.Second)
+	s.endBlock(now)
+	s.Require().Equal(group.PROPOSAL_STATUS_SUBMITTED, s.proposalStatus(fresh[0]))
+
+	now = now.Add(time.Second)
+	s.endBlock(now)
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(fresh[0]))
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(old[len(old)-1]))
+}
+
+func (s *TestSuite) TestDecisionPolicyNegativeVotingPeriod() {
+	for _, policy := range []group.DecisionPolicy{
+		group.NewThresholdDecisionPolicy("1", -1, 0),
+		group.NewPercentageDecisionPolicy("0.5", -time.Hour, 0),
+	} {
+		create := &group.MsgCreateGroupPolicy{Admin: s.addrs[0].String(), GroupId: s.groupID}
+		s.Require().NoError(create.SetDecisionPolicy(policy))
+		_, err := s.groupKeeper.CreateGroupPolicy(s.ctx, create)
+		s.Require().ErrorContains(err, "voting period cannot be negative")
+
+		update := &group.MsgUpdateGroupPolicyDecisionPolicy{Admin: s.addrs[0].String(), GroupPolicyAddress: s.groupPolicyAddr.String()}
+		s.Require().NoError(update.SetDecisionPolicy(policy))
+		_, err = s.groupKeeper.UpdateGroupPolicyDecisionPolicy(s.ctx, update)
+		s.Require().ErrorContains(err, "voting period cannot be negative")
+	}
+}
+
+func (s *TestSuite) TestPruneProposals_PerBlockLimit() {
+	ids := s.submitEmptyProposals(s.blockTime, keeper.MaxProposalsPerBlock+5)
+	now := s.blockTime.Add(2 * time.Second)
+	s.endBlock(now)
+	s.endBlock(now.Add(time.Second))
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(ids[len(ids)-1]))
+
+	now = s.blockTime.Add(2*time.Second + group.DefaultConfig().MaxExecutionPeriod)
+	s.endBlock(now)
+	s.Require().Equal(group.PROPOSAL_STATUS_UNSPECIFIED, s.proposalStatus(ids[keeper.MaxProposalsPerBlock-1]))
+	s.Require().Equal(group.PROPOSAL_STATUS_REJECTED, s.proposalStatus(ids[keeper.MaxProposalsPerBlock]))
+
+	s.endBlock(now.Add(time.Second))
+	s.Require().Equal(group.PROPOSAL_STATUS_UNSPECIFIED, s.proposalStatus(ids[len(ids)-1]))
+}

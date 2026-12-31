@@ -16,8 +16,10 @@ import (
 
 	codecaddress "github.com/cosmos/cosmos-sdk/codec/address"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	simtestutil "github.com/cosmos/cosmos-sdk/testutil/sims"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authkeeper "github.com/cosmos/cosmos-sdk/x/auth/keeper"
 	bankkeeper "github.com/cosmos/cosmos-sdk/x/bank/keeper"
 	"github.com/cosmos/cosmos-sdk/x/bank/testutil"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
@@ -32,8 +34,10 @@ type IntegrationTestSuite struct {
 	suite.Suite
 
 	ctx               sdk.Context
+	key               storetypes.StoreKey
 	addrs             []sdk.AccAddress
 	groupKeeper       keeper.Keeper
+	accountKeeper     authkeeper.AccountKeeper
 	bankKeeper        bankkeeper.Keeper
 	stakingKeeper     *stakingkeeper.Keeper
 	interfaceRegistry codectypes.InterfaceRegistry
@@ -52,6 +56,7 @@ func (s *IntegrationTestSuite) SetupTest() {
 			depinject.Supply(log.NewNopLogger()),
 		),
 		&s.interfaceRegistry,
+		&s.accountKeeper,
 		&s.bankKeeper,
 		&s.stakingKeeper,
 		&s.groupKeeper,
@@ -59,6 +64,7 @@ func (s *IntegrationTestSuite) SetupTest() {
 	s.Require().NoError(err)
 
 	ctx := app.NewContext(false)
+	s.key = app.UnsafeFindStoreKey(group.StoreKey)
 
 	ctx = ctx.WithBlockHeader(cmtproto.Header{Time: cmttime.Now()})
 

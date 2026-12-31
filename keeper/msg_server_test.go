@@ -19,11 +19,15 @@ import (
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	minttypes "github.com/cosmos/cosmos-sdk/x/mint/types"
 	"github.com/verana-labs/cosmos-group"
+	"github.com/verana-labs/cosmos-group/errors"
 	"github.com/verana-labs/cosmos-group/internal/math"
 	"github.com/verana-labs/cosmos-group/keeper"
 )
 
-var EventProposalPruned = "cosmos.group.v1.EventProposalPruned"
+var (
+	EventProposalPruned = "cosmos.group.v1.EventProposalPruned"
+	EventExec           = "cosmos.group.v1.EventExec"
+)
 
 func (s *TestSuite) TestCreateGroupWithLotsOfMembers() {
 	for i := 50; i < 70; i++ {
@@ -2663,15 +2667,14 @@ func (s *TestSuite) TestExecProposal() {
 			expExecutorResult: group.PROPOSAL_EXECUTOR_RESULT_NOT_RUN,
 			postRun:           func(sdkCtx sdk.Context) {},
 		},
-		"exec proposal before MinExecutionPeriod should fail": {
+		"exec proposal before MinExecutionPeriod is refused": {
 			setupProposal: func(ctx context.Context) uint64 {
 				msgs := []sdk.Msg{msgSend1}
 				return submitProposalAndVote(ctx, s, msgs, proposers, group.VOTE_OPTION_YES)
 			},
-			srcBlockTime:      s.blockTime.Add(4 * time.Second), // min execution date is 5s later after s.blockTime
-			expProposalStatus: group.PROPOSAL_STATUS_ACCEPTED,
-			expExecutorResult: group.PROPOSAL_EXECUTOR_RESULT_FAILURE, // Because MinExecutionPeriod has not passed
-			postRun:           func(sdkCtx sdk.Context) {},
+			srcBlockTime: s.blockTime.Add(4 * time.Second), // min execution date is 5s later after s.blockTime
+			expErr:       true,
+			expErrMsg:    "must wait until",
 		},
 		"exec proposal at exactly MinExecutionPeriod should pass": {
 			setupProposal: func(ctx context.Context) uint64 {
@@ -2722,7 +2725,7 @@ func (s *TestSuite) TestExecProposal() {
 			expExecutorResult: group.PROPOSAL_EXECUTOR_RESULT_FAILURE,
 			postRun:           func(sdkCtx sdk.Context) {},
 		},
-		"executable when failed before": {
+		"not executable when failed before": {
 			setupProposal: func(ctx context.Context) uint64 {
 				msgs := []sdk.Msg{msgSend2}
 				myProposalID := submitProposalAndVote(ctx, s, msgs, proposers, group.VOTE_OPTION_YES)
@@ -2732,17 +2735,14 @@ func (s *TestSuite) TestExecProposal() {
 				sdkCtx = sdkCtx.WithBlockTime(sdkCtx.BlockTime().Add(minExecutionPeriod)) // MinExecutionPeriod is 5s
 				s.bankKeeper.EXPECT().Send(gomock.Any(), msgSend2).Return(nil, fmt.Errorf("error"))
 				_, err := s.groupKeeper.Exec(sdkCtx, &group.MsgExec{Executor: addr1.String(), ProposalId: myProposalID})
-				s.bankKeeper.EXPECT().Send(gomock.Any(), msgSend2).Return(nil, nil)
-
 				s.Require().NoError(err)
 				s.Require().NoError(s.bankKeeper.SendCoinsFromModuleToAccount(s.sdkCtx, minttypes.ModuleName, s.groupPolicyAddr, sdk.Coins{sdk.NewInt64Coin("test", 10000)}))
 
 				return myProposalID
 			},
-			srcBlockTime:      s.blockTime.Add(minExecutionPeriod), // After min execution period end
-			expProposalStatus: group.PROPOSAL_STATUS_ACCEPTED,
-			expExecutorResult: group.PROPOSAL_EXECUTOR_RESULT_SUCCESS,
-			postRun:           func(sdkCtx sdk.Context) {},
+			srcBlockTime: s.blockTime.Add(minExecutionPeriod), // After min execution period end
+			expErr:       true,
+			expErrMsg:    "failed in a previous execution",
 		},
 	}
 	for msg, spec := range specs {
@@ -2790,6 +2790,166 @@ func (s *TestSuite) TestExecProposal() {
 			spec.postRun(sdkCtx)
 		})
 	}
+}
+
+func (s *TestSuite) TestExecRefusedBeforeMessagesRun() {
+	addr1, addr2 := s.addrs[0], s.addrs[1]
+	proposers := []string{addr2.String()}
+	msgSend := &banktypes.MsgSend{
+		FromAddress: s.groupPolicyAddr.String(),
+		ToAddress:   addr2.String(),
+		Amount:      sdk.Coins{sdk.NewInt64Coin("test", 100)},
+	}
+	early := s.sdkCtx.WithBlockTime(s.blockTime.Add(4 * time.Second))
+	ontime := s.sdkCtx.WithBlockTime(s.blockTime.Add(minExecutionPeriod))
+	late := s.sdkCtx.WithBlockTime(s.blockTime.Add(time.Second + group.DefaultConfig().MaxExecutionPeriod + time.Second))
+
+	s.Run("early exec leaves the proposal as it was and it stays executable", func() {
+		ctx, _ := s.sdkCtx.CacheContext()
+		id := submitProposalAndVote(ctx, s, []sdk.Msg{msgSend}, proposers, group.VOTE_OPTION_YES)
+
+		earlyCtx := ctx.WithBlockTime(early.BlockTime()).WithEventManager(sdk.NewEventManager())
+		_, err := s.groupKeeper.Exec(earlyCtx, &group.MsgExec{Executor: addr1.String(), ProposalId: id})
+		s.Require().ErrorIs(err, errors.ErrExecRefused)
+		s.Require().False(eventTypeFound(earlyCtx.EventManager().ABCIEvents(), EventExec))
+
+		res, err := s.groupKeeper.Proposal(ctx, &group.QueryProposalRequest{ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_STATUS_SUBMITTED, res.Proposal.Status)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_NOT_RUN, res.Proposal.ExecutorResult)
+		votes, err := s.groupKeeper.VotesByProposal(ctx, &group.QueryVotesByProposalRequest{ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Len(votes.Votes, 1)
+
+		s.bankKeeper.EXPECT().Send(gomock.Any(), msgSend).Return(nil, nil)
+		execRes, err := s.groupKeeper.Exec(ctx.WithBlockTime(ontime.BlockTime()), &group.MsgExec{Executor: addr1.String(), ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_SUCCESS, execRes.Result)
+	})
+
+	s.Run("late exec is refused and leaves the proposal as it was", func() {
+		ctx, _ := s.sdkCtx.CacheContext()
+		id := submitProposalAndVote(ctx, s, []sdk.Msg{msgSend}, proposers, group.VOTE_OPTION_YES)
+
+		_, err := s.groupKeeper.Exec(ctx.WithBlockTime(late.BlockTime()), &group.MsgExec{Executor: addr1.String(), ProposalId: id})
+		s.Require().ErrorIs(err, errors.ErrExecRefused)
+
+		res, err := s.groupKeeper.Proposal(ctx, &group.QueryProposalRequest{ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_NOT_RUN, res.Proposal.ExecutorResult)
+	})
+
+	s.Run("failed exec is final for every executor", func() {
+		ctx, _ := s.sdkCtx.CacheContext()
+		id := submitProposalAndVote(ctx, s, []sdk.Msg{msgSend}, proposers, group.VOTE_OPTION_YES)
+
+		s.bankKeeper.EXPECT().Send(gomock.Any(), msgSend).Return(nil, fmt.Errorf("error")).Times(1)
+		execCtx := ctx.WithBlockTime(ontime.BlockTime()).WithEventManager(sdk.NewEventManager())
+		execRes, err := s.groupKeeper.Exec(execCtx, &group.MsgExec{Executor: addr1.String(), ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_FAILURE, execRes.Result)
+		s.Require().True(eventTypeFound(execCtx.EventManager().ABCIEvents(), EventExec))
+
+		for _, executor := range []sdk.AccAddress{addr1, addr2, s.addrs[2]} {
+			againCtx := execCtx.WithEventManager(sdk.NewEventManager())
+			_, err = s.groupKeeper.Exec(againCtx, &group.MsgExec{Executor: executor.String(), ProposalId: id})
+			s.Require().ErrorIs(err, errors.ErrExecRefused)
+			s.Require().False(eventTypeFound(againCtx.EventManager().ABCIEvents(), EventExec))
+		}
+
+		res, err := s.groupKeeper.Proposal(ctx, &group.QueryProposalRequest{ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_FAILURE, res.Proposal.ExecutorResult)
+	})
+}
+
+func (s *TestSuite) TestExecTryRefusedBeforeMessagesRun() {
+	addr1, addr2 := s.addrs[0], s.addrs[1]
+	msgSend := &banktypes.MsgSend{
+		FromAddress: s.groupPolicyAddr.String(),
+		ToAddress:   addr2.String(),
+		Amount:      sdk.Coins{sdk.NewInt64Coin("test", 100)},
+	}
+	ontime := s.blockTime.Add(minExecutionPeriod)
+
+	s.Run("vote with exec try before min execution period records the vote", func() {
+		ctx, _ := s.sdkCtx.CacheContext()
+		ctx = ctx.WithEventManager(sdk.NewEventManager())
+		id := submitProposal(ctx, s, []sdk.Msg{msgSend}, []string{s.addrs[4].String()})
+
+		_, err := s.groupKeeper.Vote(ctx, &group.MsgVote{
+			ProposalId: id, Voter: addr2.String(), Option: group.VOTE_OPTION_YES, Exec: group.Exec_EXEC_TRY,
+		})
+		s.Require().NoError(err)
+		s.Require().False(eventTypeFound(ctx.EventManager().ABCIEvents(), EventExec))
+
+		res, err := s.groupKeeper.Proposal(ctx, &group.QueryProposalRequest{ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_STATUS_SUBMITTED, res.Proposal.Status)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_NOT_RUN, res.Proposal.ExecutorResult)
+		votes, err := s.groupKeeper.VotesByProposal(ctx, &group.QueryVotesByProposalRequest{ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Len(votes.Votes, 1)
+
+		s.bankKeeper.EXPECT().Send(gomock.Any(), msgSend).Return(nil, nil)
+		execRes, err := s.groupKeeper.Exec(ctx.WithBlockTime(ontime), &group.MsgExec{Executor: addr1.String(), ProposalId: id})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_SUCCESS, execRes.Result)
+	})
+
+	s.Run("submit with exec try before min execution period records proposal and votes", func() {
+		ctx, _ := s.sdkCtx.CacheContext()
+		ctx = ctx.WithEventManager(sdk.NewEventManager())
+		req := &group.MsgSubmitProposal{
+			GroupPolicyAddress: s.groupPolicyAddr.String(),
+			Proposers:          []string{addr2.String()},
+			Exec:               group.Exec_EXEC_TRY,
+		}
+		s.Require().NoError(req.SetMsgs([]sdk.Msg{msgSend}))
+		subRes, err := s.groupKeeper.SubmitProposal(ctx, req)
+		s.Require().NoError(err)
+		s.Require().False(eventTypeFound(ctx.EventManager().ABCIEvents(), EventExec))
+
+		res, err := s.groupKeeper.Proposal(ctx, &group.QueryProposalRequest{ProposalId: subRes.ProposalId})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_NOT_RUN, res.Proposal.ExecutorResult)
+		votes, err := s.groupKeeper.VotesByProposal(ctx, &group.QueryVotesByProposalRequest{ProposalId: subRes.ProposalId})
+		s.Require().NoError(err)
+		s.Require().Len(votes.Votes, 1)
+	})
+
+	s.Run("failing message under exec try records failure and is final", func() {
+		ctx, _ := s.sdkCtx.CacheContext()
+		policyReq := &group.MsgCreateGroupPolicy{Admin: addr1.String(), GroupId: s.groupID}
+		s.Require().NoError(policyReq.SetDecisionPolicy(group.NewThresholdDecisionPolicy("2", time.Second, 0)))
+		s.setNextAccount()
+		policyRes, err := s.groupKeeper.CreateGroupPolicy(ctx, policyReq)
+		s.Require().NoError(err)
+
+		failing := &banktypes.MsgSend{
+			FromAddress: policyRes.Address,
+			ToAddress:   addr2.String(),
+			Amount:      sdk.Coins{sdk.NewInt64Coin("test", 100)},
+		}
+		req := &group.MsgSubmitProposal{
+			GroupPolicyAddress: policyRes.Address,
+			Proposers:          []string{addr2.String()},
+			Exec:               group.Exec_EXEC_TRY,
+		}
+		s.Require().NoError(req.SetMsgs([]sdk.Msg{failing}))
+		s.bankKeeper.EXPECT().Send(gomock.Any(), failing).Return(nil, fmt.Errorf("error")).Times(1)
+		execCtx := ctx.WithEventManager(sdk.NewEventManager())
+		subRes, err := s.groupKeeper.SubmitProposal(execCtx, req)
+		s.Require().NoError(err)
+		s.Require().True(eventTypeFound(execCtx.EventManager().ABCIEvents(), EventExec))
+
+		res, err := s.groupKeeper.Proposal(ctx, &group.QueryProposalRequest{ProposalId: subRes.ProposalId})
+		s.Require().NoError(err)
+		s.Require().Equal(group.PROPOSAL_EXECUTOR_RESULT_FAILURE, res.Proposal.ExecutorResult)
+
+		_, err = s.groupKeeper.Exec(ctx, &group.MsgExec{Executor: addr1.String(), ProposalId: subRes.ProposalId})
+		s.Require().ErrorIs(err, errors.ErrExecRefused)
+	})
 }
 
 func (s *TestSuite) TestExecPrunedProposalsAndVotes() {
@@ -2917,7 +3077,7 @@ func (s *TestSuite) TestExecPrunedProposalsAndVotes() {
 			},
 			expExecutorResult: group.PROPOSAL_EXECUTOR_RESULT_FAILURE,
 		},
-		"pruned when proposal is executable when failed before": {
+		"not pruned when proposal failed before": {
 			setupProposal: func(ctx context.Context) uint64 {
 				msgSend2 := &banktypes.MsgSend{
 					FromAddress: s.groupPolicyAddr.String(),
@@ -2935,13 +3095,12 @@ func (s *TestSuite) TestExecPrunedProposalsAndVotes() {
 				sdkCtx := sdk.UnwrapSDKContext(ctx)
 				sdkCtx = sdkCtx.WithBlockTime(sdkCtx.BlockTime().Add(minExecutionPeriod))
 				_, err := s.groupKeeper.Exec(sdkCtx, &group.MsgExec{Executor: addr1.String(), ProposalId: myProposalID})
-				s.bankKeeper.EXPECT().Send(gomock.Any(), msgSend2).Return(nil, nil)
 
 				s.Require().NoError(err)
 				return myProposalID
 			},
-			expErrMsg:         "load proposal: not found",
-			expExecutorResult: group.PROPOSAL_EXECUTOR_RESULT_SUCCESS,
+			expErr:    true,
+			expErrMsg: "failed in a previous execution",
 		},
 	}
 	for msg, spec := range specs {

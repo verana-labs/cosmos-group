@@ -5,15 +5,18 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	errorsmod "cosmossdk.io/errors"
 
+	"github.com/cosmos/cosmos-sdk/store/v2/prefix"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
+	vestexported "github.com/cosmos/cosmos-sdk/x/auth/vesting/exported"
 	govtypes "github.com/cosmos/cosmos-sdk/x/gov/types"
 	"github.com/verana-labs/cosmos-group"
 	"github.com/verana-labs/cosmos-group/errors"
@@ -347,6 +350,9 @@ func (k Keeper) CreateGroupPolicy(goCtx context.Context, msg *group.MsgCreateGro
 	if err := policy.ValidateBasic(); err != nil {
 		return nil, errorsmod.Wrap(err, "decision policy")
 	}
+	if err := assertVotingPeriod(policy); err != nil {
+		return nil, err
+	}
 
 	reqGroupAdmin, err := k.accKeeper.AddressCodec().StringToBytes(msg.GetAdmin())
 	if err != nil {
@@ -387,10 +393,18 @@ func (k Keeper) CreateGroupPolicy(goCtx context.Context, msg *group.MsgCreateGro
 			return nil, err
 		}
 		accountAddr = sdk.AccAddress(ac.Address())
-		if k.accKeeper.GetAccount(ctx, accountAddr) != nil {
-			// handle a rare collision, in which case we just go on to the
-			// next sequence value and derive a new address.
-			continue
+		if existing := k.accKeeper.GetAccount(ctx, accountAddr); existing != nil {
+			if !claimablePolicyAccount(existing) {
+				// handle a rare collision, in which case we just go on to the
+				// next sequence value and derive a new address.
+				continue
+			}
+			// Funds sent to the address before the policy existed; keep them.
+			if err := existing.SetPubKey(ac); err != nil {
+				return nil, errorsmod.Wrap(err, "could not claim group policy account")
+			}
+			k.accKeeper.SetAccount(ctx, existing)
+			break
 		}
 
 		// group policy accounts are unclaimable base accounts
@@ -429,6 +443,21 @@ func (k Keeper) CreateGroupPolicy(goCtx context.Context, msg *group.MsgCreateGro
 	return &group.MsgCreateGroupPolicyResponse{Address: accountAddr.String()}, nil
 }
 
+// claimablePolicyAccount reports whether an account at a derived policy
+// address can become the policy account: a base or vesting account that never
+// signed, as nobody holds a key for that address.
+func claimablePolicyAccount(acc sdk.AccountI) bool {
+	if acc.GetPubKey() != nil || acc.GetSequence() != 0 {
+		return false
+	}
+	switch acc.(type) {
+	case *authtypes.BaseAccount, vestexported.VestingAccount:
+		return true
+	default:
+		return false
+	}
+}
+
 func (k Keeper) UpdateGroupPolicyAdmin(goCtx context.Context, msg *group.MsgUpdateGroupPolicyAdmin) (*group.MsgUpdateGroupPolicyAdminResponse, error) {
 	if strings.EqualFold(msg.Admin, msg.NewAdmin) {
 		return nil, errorsmod.Wrap(errors.ErrInvalid, "new and old admin are same")
@@ -460,6 +489,9 @@ func (k Keeper) UpdateGroupPolicyDecisionPolicy(goCtx context.Context, msg *grou
 
 	if err := policy.ValidateBasic(); err != nil {
 		return nil, errorsmod.Wrap(err, "decision policy")
+	}
+	if err := assertVotingPeriod(policy); err != nil {
+		return nil, err
 	}
 
 	ctx := sdk.UnwrapSDKContext(goCtx)
@@ -597,6 +629,12 @@ func (k Keeper) SubmitProposal(goCtx context.Context, msg *group.MsgSubmitPropos
 		return nil, err
 	}
 
+	// A policy already in state can hold one: nobody could vote, and the
+	// EndBlocker may have passed the voting period end already.
+	if err := assertVotingPeriod(policy); err != nil {
+		return nil, err
+	}
+
 	m := &group.Proposal{
 		Id:                 k.proposalTable.Sequence().PeekNextVal(ctx.KVStore(k.key)),
 		GroupPolicyAddress: msg.GroupPolicyAddress,
@@ -648,7 +686,7 @@ func (k Keeper) SubmitProposal(goCtx context.Context, msg *group.MsgSubmitPropos
 			// but that could be revisited (eg using the group policy)
 			Executor: msg.Proposers[0],
 		})
-		if err != nil {
+		if err != nil && !stderrors.Is(err, errors.ErrExecRefused) {
 			return &group.MsgSubmitProposalResponse{ProposalId: id}, errorsmod.Wrap(err, "the proposal was created but failed on exec")
 		}
 	}
@@ -771,7 +809,7 @@ func (k Keeper) Vote(goCtx context.Context, msg *group.MsgVote) (*group.MsgVoteR
 	// Try to execute proposal immediately
 	if msg.Exec == group.Exec_EXEC_TRY {
 		_, err = k.Exec(ctx, &group.MsgExec{ProposalId: msg.ProposalId, Executor: msg.Voter})
-		if err != nil {
+		if err != nil && !stderrors.Is(err, errors.ErrExecRefused) {
 			return nil, err
 		}
 	}
@@ -823,13 +861,25 @@ func (k Keeper) doTallyAndUpdate(ctx sdk.Context, proposal *group.Proposal, grou
 	return nil
 }
 
-// Exec executes the messages from a proposal.
+// Exec executes the messages from a proposal. An execution refused before any
+// message runs returns an ErrExecRefused and leaves the state untouched. A
+// proposal whose execution failed is final and is never executed again.
 func (k Keeper) Exec(goCtx context.Context, msg *group.MsgExec) (*group.MsgExecResponse, error) {
+	ctx := sdk.UnwrapSDKContext(goCtx)
+	cacheCtx, flush := ctx.CacheContext()
+	res, err := k.exec(cacheCtx, msg)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return res, nil
+}
+
+func (k Keeper) exec(ctx sdk.Context, msg *group.MsgExec) (*group.MsgExecResponse, error) {
 	if msg.ProposalId == 0 {
 		return nil, errorsmod.Wrap(errors.ErrEmpty, "proposal id")
 	}
 
-	ctx := sdk.UnwrapSDKContext(goCtx)
 	proposal, err := k.getProposal(ctx, msg.ProposalId)
 	if err != nil {
 		return nil, err
@@ -837,6 +887,14 @@ func (k Keeper) Exec(goCtx context.Context, msg *group.MsgExec) (*group.MsgExecR
 
 	if proposal.Status != group.PROPOSAL_STATUS_SUBMITTED && proposal.Status != group.PROPOSAL_STATUS_ACCEPTED {
 		return nil, errorsmod.Wrapf(errors.ErrInvalid, "not possible to exec with proposal status %s", proposal.Status.String())
+	}
+
+	if proposal.ExecutorResult == group.PROPOSAL_EXECUTOR_RESULT_FAILURE {
+		return nil, errorsmod.Wrapf(errors.ErrExecRefused, "proposal %d failed in a previous execution and is final", proposal.Id)
+	}
+	executing := sdk.Uint64ToBigEndian(proposal.Id)
+	if prefix.NewStore(ctx.KVStore(k.key), []byte{ExecutingPrefix}).Has(executing) {
+		return nil, errorsmod.Wrapf(errors.ErrExecRefused, "proposal %d is being executed", proposal.Id)
 	}
 
 	policyInfo, err := k.getGroupPolicyInfo(ctx, proposal.GroupPolicyAddress)
@@ -861,21 +919,29 @@ func (k Keeper) Exec(goCtx context.Context, msg *group.MsgExec) (*group.MsgExecR
 	// Execute proposal payload.
 	var logs string
 	if proposal.Status == group.PROPOSAL_STATUS_ACCEPTED && proposal.ExecutorResult != group.PROPOSAL_EXECUTOR_RESULT_SUCCESS {
-		// Caching context so that we don't update the store in case of failure.
-		cacheCtx, flush := ctx.CacheContext()
-
 		addr, err := k.accKeeper.AddressCodec().StringToBytes(policyInfo.Address)
 		if err != nil {
 			return nil, err
 		}
 
 		decisionPolicy := policyInfo.DecisionPolicy.GetCachedValue().(group.DecisionPolicy)
-		if results, err := k.doExecuteMsgs(cacheCtx, k.router, proposal, addr, decisionPolicy); err != nil {
+		msgs, err := k.checkExecutable(ctx, proposal, addr, decisionPolicy)
+		if err != nil {
+			return nil, err
+		}
+
+		// Caching context so that we don't update the store in case of failure.
+		cacheCtx, flush := ctx.CacheContext()
+		// A message that executes this proposal again is refused.
+		marks := prefix.NewStore(cacheCtx.KVStore(k.key), []byte{ExecutingPrefix})
+		marks.Set(executing, []byte{})
+		if results, err := k.doExecuteMsgs(cacheCtx, msgs); err != nil {
 			proposal.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_FAILURE
 			logs = fmt.Sprintf("proposal execution failed on proposal %d, because of error %s", proposal.Id, err.Error())
 			k.Logger(ctx).Info("proposal execution failed", "cause", err, "proposalID", proposal.Id)
 		} else {
 			proposal.ExecutorResult = group.PROPOSAL_EXECUTOR_RESULT_SUCCESS
+			marks.Delete(executing)
 			flush()
 
 			for _, res := range results {
@@ -1165,6 +1231,16 @@ func (k Keeper) validateMembers(members []group.MemberRequest) error {
 // isProposer checks that an address is a proposer of a given proposal.
 func isProposer(proposal group.Proposal, address string) bool {
 	return slices.Contains(proposal.Proposers, address)
+}
+
+// assertVotingPeriod refuses a negative voting period. It is not part of
+// ValidateBasic, which also runs on every write and genesis import of a policy
+// that an earlier version accepted.
+func assertVotingPeriod(policy group.DecisionPolicy) error {
+	if policy.GetVotingPeriod() < 0 {
+		return errorsmod.Wrap(errors.ErrInvalid, "voting period cannot be negative")
+	}
+	return nil
 }
 
 func validateMsgs(msgs []sdk.Msg) error {

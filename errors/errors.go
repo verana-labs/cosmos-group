@@ -14,4 +14,7 @@ var (
 	ErrUnauthorized = errors.Register(groupCodespace, 7, "unauthorized")
 	ErrModified     = errors.Register(groupCodespace, 8, "modified")
 	ErrExpired      = errors.Register(groupCodespace, 9, "expired")
+
+	// ErrExecRefused marks an execution refused before any message ran.
+	ErrExecRefused = errors.Register(groupCodespace, 10, "execution refused")
 )
